@@ -1,0 +1,1836 @@
+#!/usr/bin/env python3
+
+import csv
+import io
+import json
+import os
+import platform
+import re
+import shutil
+import sqlite3
+import subprocess
+import threading
+import time
+import traceback
+
+from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import urlsplit
+
+
+# ============================================================
+# SENTINEL — LOCAL SECURITY OPERATIONS CENTER
+# ============================================================
+
+HOST = "127.0.0.1"
+PORT = 8080
+INTERVAL = 5
+RETENTION = 86400
+
+DATA_DIR = Path(
+    os.environ.get(
+        "SENTINEL_DATA",
+        str(Path.home() / ".local" / "share" / "sentinel")
+    )
+)
+
+DATA_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
+
+DB = DATA_DIR / "sentinel.db"
+
+LOCK = threading.Lock()
+LATEST = None
+COLLECTOR_ERROR = False
+
+os.umask(0o077)
+
+
+# ============================================================
+# DATABASE
+# ============================================================
+
+def database():
+    return sqlite3.connect(DB, timeout=10)
+
+
+def initialize():
+    with database() as db:
+        db.execute("PRAGMA journal_mode=WAL")
+
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS metrics (
+                ts INTEGER PRIMARY KEY,
+                rx REAL,
+                tx REAL,
+                cpu REAL,
+                ram REAL,
+                disk REAL,
+                connections INTEGER,
+                auth INTEGER
+            )
+        """)
+
+
+def save_metrics(m):
+    with database() as db:
+        db.execute("""
+            INSERT OR REPLACE INTO metrics
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        """, (
+            m["ts"],
+            m["rx"],
+            m["tx"],
+            m["cpu"],
+            m["ram"],
+            m["disk"],
+            m["connections"],
+            m["auth"]
+        ))
+
+        db.execute(
+            "DELETE FROM metrics WHERE ts < ?",
+            (m["ts"] - RETENTION,)
+        )
+
+
+def history(seconds):
+    cutoff = int(time.time()) - seconds
+
+    with database() as db:
+        rows = db.execute("""
+            SELECT ts, rx, tx
+            FROM metrics
+            WHERE ts >= ?
+            ORDER BY ts
+        """, (cutoff,)).fetchall()
+
+    # Reduce chart density for larger time ranges.
+    if len(rows) <= 600:
+        return rows
+
+    size = (len(rows) + 599) // 600
+    result = []
+
+    for i in range(0, len(rows), size):
+        group = rows[i:i + size]
+
+        result.append([
+            group[-1][0],
+            sum(x[1] for x in group) / len(group),
+            sum(x[2] for x in group) / len(group)
+        ])
+
+    return result
+
+
+# ============================================================
+# LINUX TELEMETRY
+# ============================================================
+
+def read_text(path, default=""):
+    try:
+        return Path(path).read_text().strip()
+    except (OSError, UnicodeError):
+        return default
+
+
+def cpu_snapshot():
+    values = list(
+        map(int, read_text("/proc/stat").splitlines()[0].split()[1:])
+    )
+
+    total = sum(values[:8])
+    idle = values[3] + values[4]
+
+    return total, idle
+
+
+def cpu_usage(previous, current):
+    total = current[0] - previous[0]
+    idle = current[1] - previous[1]
+
+    if total <= 0:
+        return 0
+
+    return round(max(0, min(100, 100 * (1 - idle / total))), 1)
+
+
+def memory_usage():
+    values = {}
+
+    for line in read_text("/proc/meminfo").splitlines():
+        parts = line.split()
+
+        if len(parts) >= 2:
+            values[parts[0].rstrip(":")] = int(parts[1])
+
+    total = values["MemTotal"]
+    available = values.get("MemAvailable", values.get("MemFree", 0))
+
+    return round(100 * (1 - available / total), 1)
+
+
+def disk_usage():
+    disk = shutil.disk_usage("/")
+    return round(disk.used / disk.total * 100, 1)
+
+
+def uptime():
+    return int(float(read_text("/proc/uptime", "0").split()[0]))
+
+
+def network_interfaces():
+    result = {}
+
+    for line in read_text("/proc/net/dev").splitlines()[2:]:
+        if ":" not in line:
+            continue
+
+        name, data = line.split(":", 1)
+        name = name.strip()
+
+        if name == "lo":
+            continue
+
+        v = list(map(int, data.split()))
+
+        if len(v) < 16:
+            continue
+
+        result[name] = {
+            "name": name,
+            "state": read_text(
+                f"/sys/class/net/{name}/operstate", "unknown"
+            ),
+            "rx": v[0],
+            "tx": v[8],
+            "rx_packets": v[1],
+            "tx_packets": v[9],
+            "errors": v[2] + v[10],
+            "drops": v[3] + v[11]
+        }
+
+    return result
+
+
+def network_rates(previous, current, elapsed):
+    rx = 0
+    tx = 0
+
+    for name, values in current.items():
+        if name not in previous:
+            continue
+
+        rx += max(0, values["rx"] - previous[name]["rx"])
+        tx += max(0, values["tx"] - previous[name]["tx"])
+
+    return (
+        round(rx * 8 / elapsed / 1_000_000, 4),
+        round(tx * 8 / elapsed / 1_000_000, 4)
+    )
+
+
+def connection_count():
+    count = 0
+
+    for path in ("/proc/net/tcp", "/proc/net/tcp6"):
+        for line in read_text(path).splitlines()[1:]:
+            fields = line.split()
+
+            if len(fields) > 3 and fields[3] == "01":
+                count += 1
+
+    return count
+
+
+# ============================================================
+# DEFENSIVE SECURITY HEALTH
+# ============================================================
+
+def service_status(name):
+    if not shutil.which("systemctl"):
+        return "UNKNOWN"
+
+    try:
+        result = subprocess.run(
+            ["systemctl", "is-active", name],
+            capture_output=True,
+            text=True,
+            timeout=3
+        )
+
+        state = result.stdout.strip()
+
+        if state == "active":
+            return "ACTIVE"
+
+        if state in ("inactive", "failed", "deactivating"):
+            return state.upper()
+
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+
+    return "UNKNOWN"
+
+
+def firewall_status():
+    states = [
+        service_status("ufw"),
+        service_status("firewalld"),
+        service_status("nftables")
+    ]
+
+    if "ACTIVE" in states:
+        return "ACTIVE"
+
+    if "FAILED" in states:
+        return "FAILED"
+
+    if "INACTIVE" in states:
+        return "INACTIVE"
+
+    return "UNKNOWN"
+
+
+def mac_status():
+    selinux = Path("/sys/fs/selinux/enforce")
+
+    if selinux.exists():
+        value = read_text(selinux)
+
+        if value == "1":
+            return "ENFORCING"
+
+        if value == "0":
+            return "PERMISSIVE"
+
+    apparmor = read_text("/sys/module/apparmor/parameters/enabled")
+
+    if apparmor.upper() == "Y":
+        return "ENABLED"
+
+    if apparmor.upper() == "N":
+        return "DISABLED"
+
+    return "UNKNOWN"
+
+
+def ssh_failures():
+    """
+    Count failed SSH authentication messages in the local
+    system journal during the last hour.
+
+    No usernames, source addresses, or journal contents are
+    stored or returned to the dashboard.
+    """
+
+    if not shutil.which("journalctl"):
+        return None
+
+    try:
+        result = subprocess.run(
+            [
+                "journalctl",
+                "--since", "1 hour ago",
+                "--no-pager",
+                "-q",
+                "-o", "cat",
+                "-u", "ssh.service",
+                "-u", "sshd.service"
+            ],
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=8
+        )
+
+        if result.returncode != 0 or result.stderr.strip():
+            return None
+
+        if not result.stdout.strip():
+            return None
+
+        pattern = re.compile(
+            r"Failed (?:password|publickey|keyboard-interactive)",
+            re.IGNORECASE
+        )
+
+        return sum(
+            1 for line in result.stdout.splitlines()
+            if pattern.search(line)
+        )
+
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+
+def security_snapshot():
+    return {
+        "firewall": firewall_status(),
+        "fail2ban": service_status("fail2ban"),
+        "mac": mac_status(),
+        "auth": ssh_failures(),
+        "checked": int(time.time())
+    }
+
+
+def build_alerts(m):
+    alerts = []
+
+    def add(level, title, detail):
+        alerts.append({
+            "level": level,
+            "title": title,
+            "detail": detail
+        })
+
+    auth = m["auth"]
+
+    if auth is not None and auth >= 20:
+        add(
+            "HIGH",
+            "Elevated SSH authentication failures",
+            f"{auth} matching failure events during the last hour."
+        )
+    elif auth is not None and auth >= 5:
+        add(
+            "MEDIUM",
+            "SSH authentication warning",
+            f"{auth} matching failure events during the last hour."
+        )
+
+    if m["firewall"] in ("INACTIVE", "FAILED"):
+        add(
+            "MEDIUM",
+            "Firewall service requires review",
+            "No monitored firewall service reports active."
+        )
+
+    if m["mac"] in ("PERMISSIVE", "DISABLED"):
+        add(
+            "MEDIUM",
+            "Mandatory access control",
+            "Local access-control enforcement requires review."
+        )
+
+    if m["disk"] >= 90:
+        add(
+            "HIGH",
+            "Critical disk utilization",
+            "Root filesystem usage exceeds 90%."
+        )
+
+    if m["ram"] >= 90:
+        add(
+            "MEDIUM",
+            "High memory utilization",
+            "Available system memory is low."
+        )
+
+    if m["cpu"] >= 95:
+        add(
+            "MEDIUM",
+            "High CPU utilization",
+            "Current CPU utilization exceeds 95%."
+        )
+
+    return alerts
+
+
+# ============================================================
+# BACKGROUND COLLECTOR
+# ============================================================
+
+def collector():
+    global LATEST, COLLECTOR_ERROR
+
+    previous_network = network_interfaces()
+    previous_cpu = cpu_snapshot()
+    previous_time = time.monotonic()
+
+    security = {}
+    next_security = 0
+
+    while True:
+        try:
+            now = time.monotonic()
+
+            if now >= next_security:
+                security = security_snapshot()
+                next_security = time.monotonic() + 60
+
+            current_network = network_interfaces()
+            current_cpu = cpu_snapshot()
+            now = time.monotonic()
+
+            elapsed = max(now - previous_time, 0.001)
+
+            rx, tx = network_rates(
+                previous_network,
+                current_network,
+                elapsed
+            )
+
+            m = {
+                "ts": int(time.time()),
+                "host": platform.node(),
+                "kernel": platform.release(),
+                "rx": rx,
+                "tx": tx,
+                "cpu": cpu_usage(previous_cpu, current_cpu),
+                "ram": memory_usage(),
+                "disk": disk_usage(),
+                "uptime": uptime(),
+                "connections": connection_count(),
+                "interfaces": list(current_network.values()),
+                **security
+            }
+
+            m["alerts"] = build_alerts(m)
+
+            save_metrics(m)
+
+            with LOCK:
+                LATEST = m
+                COLLECTOR_ERROR = False
+
+            previous_network = current_network
+            previous_cpu = current_cpu
+            previous_time = now
+
+        except Exception:
+            with LOCK:
+                COLLECTOR_ERROR = True
+
+            traceback.print_exc()
+
+        time.sleep(INTERVAL)
+
+
+# ============================================================
+# FRONTEND
+# ============================================================
+
+HTML = r"""
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>SENTINEL — Security Operations</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+
+<body>
+
+<aside>
+    <div class="brand">
+        <div class="logo">⬡</div>
+        <div>
+            <strong>SENTINEL</strong>
+            <small>SECURITY OPERATIONS</small>
+        </div>
+    </div>
+
+    <div class="navlabel">WORKSPACE</div>
+
+    <nav>
+        <a href="#overview">◈ &nbsp; Overview</a>
+        <a href="#traffic">⌁ &nbsp; Network traffic</a>
+        <a href="#security">◇ &nbsp; Security posture</a>
+        <a href="#alerts">△ &nbsp; Security alerts</a>
+        <a href="#interfaces">▤ &nbsp; Interfaces</a>
+    </nav>
+
+    <div class="navlabel">REPORTING</div>
+
+    <nav>
+        <a href="/export.csv">↓ &nbsp; Export metrics</a>
+    </nav>
+
+    <div class="sidebarbottom">
+        <div class="node">● LOCAL COLLECTOR</div>
+        <div id="hostname">Connecting...</div>
+        <small id="kernel"></small>
+        <p>Sentinel Core / 1.0</p>
+    </div>
+</aside>
+
+<main id="overview">
+
+    <header>
+        <div>
+            <div class="eyebrow">INFRASTRUCTURE / MONITORING</div>
+            <h1>Security overview</h1>
+            <p>Real-time host and network telemetry</p>
+        </div>
+
+        <div class="header-right">
+            <div id="status" class="badge unknown">● CONNECTING</div>
+            <div id="clock">--:--:--</div>
+        </div>
+    </header>
+
+    <div id="error" hidden></div>
+
+    <section class="stats">
+        <article class="card stat">
+            <div class="stathead">
+                <span>INBOUND TRAFFIC</span>
+                <b class="cyan">↓</b>
+            </div>
+            <div class="value cyan" id="rx">—</div>
+            <div class="sub">Mbps · received</div>
+            <canvas id="rxspark" class="spark"></canvas>
+        </article>
+
+        <article class="card stat">
+            <div class="stathead">
+                <span>OUTBOUND TRAFFIC</span>
+                <b class="purple">↑</b>
+            </div>
+            <div class="value purple" id="tx">—</div>
+            <div class="sub">Mbps · transmitted</div>
+            <canvas id="txspark" class="spark"></canvas>
+        </article>
+
+        <article class="card stat">
+            <div class="stathead">
+                <span>TCP CONNECTIONS</span>
+                <b class="green">⌁</b>
+            </div>
+            <div class="value" id="connections">—</div>
+            <div class="sub">Established TCP sockets</div>
+            <div class="statfooter">IPv4 + IPv6</div>
+        </article>
+
+        <article class="card stat">
+            <div class="stathead">
+                <span>AUTH FAILURES</span>
+                <b class="amber">△</b>
+            </div>
+            <div class="value amber" id="auth">—</div>
+            <div class="sub">SSH events · last 60 minutes</div>
+            <div class="statfooter" id="authinfo">Checking journal</div>
+        </article>
+    </section>
+
+    <section class="grid" id="traffic">
+        <article class="card chartcard">
+            <div class="panelhead">
+                <div>
+                    <h2>Network throughput</h2>
+                    <p>Aggregate interface traffic · Mbps</p>
+                </div>
+
+                <div class="ranges">
+                    <button data-range="900">15M</button>
+                    <button data-range="3600" class="active">1H</button>
+                    <button data-range="21600">6H</button>
+                    <button data-range="86400">24H</button>
+                </div>
+            </div>
+
+            <div class="chartwrap">
+                <canvas id="chart"></canvas>
+                <div id="tooltip" hidden></div>
+            </div>
+
+            <div class="legend">
+                <span><i class="dot in"></i>Inbound</span>
+                <span><i class="dot out"></i>Outbound</span>
+            </div>
+        </article>
+
+        <article class="card">
+            <div class="panelhead">
+                <div>
+                    <h2>Host health</h2>
+                    <p>Infrastructure resources</p>
+                </div>
+                <span class="green">◉</span>
+            </div>
+
+            <div class="meter">
+                <div>CPU utilization <b id="cpu">—</b></div>
+                <progress id="cpubar" max="100" value="0"></progress>
+            </div>
+
+            <div class="meter">
+                <div>Memory usage <b id="ram">—</b></div>
+                <progress id="rambar" max="100" value="0"></progress>
+            </div>
+
+            <div class="meter">
+                <div>Root filesystem <b id="disk">—</b></div>
+                <progress id="diskbar" max="100" value="0"></progress>
+            </div>
+
+            <div class="uptime">
+                <span>System uptime</span>
+                <strong id="uptime">—</strong>
+            </div>
+        </article>
+    </section>
+
+    <section class="grid equal">
+
+        <article class="card" id="security">
+            <div class="panelhead">
+                <div>
+                    <h2>Security posture</h2>
+                    <p>Local defensive controls</p>
+                </div>
+                <span class="cyan">◇</span>
+            </div>
+
+            <div class="control">
+                <span>Firewall service</span>
+                <b id="firewall" class="badge unknown">UNKNOWN</b>
+            </div>
+
+            <div class="control">
+                <span>Fail2ban</span>
+                <b id="fail2ban" class="badge unknown">UNKNOWN</b>
+            </div>
+
+            <div class="control">
+                <span>AppArmor / SELinux</span>
+                <b id="mac" class="badge unknown">UNKNOWN</b>
+            </div>
+
+            <div class="control">
+                <span>SSH journal visibility</span>
+                <b id="journal" class="badge unknown">UNKNOWN</b>
+            </div>
+
+            <p class="note">
+                Service state does not verify firewall rules or policy coverage.
+            </p>
+        </article>
+
+        <article class="card" id="alerts">
+            <div class="panelhead">
+                <div>
+                    <h2>Security alerts</h2>
+                    <p>Current threshold-based findings</p>
+                </div>
+                <span class="alertcount" id="alertcount">0</span>
+            </div>
+
+            <div id="alertlist"></div>
+        </article>
+
+    </section>
+
+    <section class="card" id="interfaces">
+        <div class="panelhead">
+            <div>
+                <h2>Network interfaces</h2>
+                <p>Kernel counters since interface creation or reset</p>
+            </div>
+            <a href="/export.csv" class="export">↓ Export CSV</a>
+        </div>
+
+        <div class="tablewrap">
+            <table>
+                <thead>
+                    <tr>
+                        <th>INTERFACE</th>
+                        <th>STATE</th>
+                        <th>RECEIVED</th>
+                        <th>TRANSMITTED</th>
+                        <th>RX PACKETS</th>
+                        <th>TX PACKETS</th>
+                        <th>DROPS</th>
+                        <th>ERRORS</th>
+                    </tr>
+                </thead>
+
+                <tbody id="interfacebody"></tbody>
+            </table>
+        </div>
+    </section>
+
+    <footer>
+        <span>SENTINEL / LOCAL SECURITY OPERATIONS</span>
+        <span id="updated">Waiting for telemetry...</span>
+    </footer>
+
+</main>
+
+<script src="/app.js"></script>
+</body>
+</html>
+"""
+
+
+CSS = r"""
+:root {
+    --bg:#070b14;
+    --panel:#0e1523;
+    --border:#1d2a40;
+    --text:#e5edf9;
+    --muted:#8493ae;
+    --cyan:#2dd4ff;
+    --green:#36e1a3;
+    --purple:#a78bfa;
+    --amber:#ffbf5b;
+    --red:#ff647c;
+}
+
+* {box-sizing:border-box}
+html {scroll-behavior:smooth}
+body {
+    margin:0;
+    background:var(--bg);
+    color:var(--text);
+    font:14px system-ui,-apple-system,sans-serif;
+}
+
+aside {
+    position:fixed;
+    inset:0 auto 0 0;
+    width:232px;
+    background:#0a101c;
+    border-right:1px solid var(--border);
+    padding:30px 18px;
+    display:flex;
+    flex-direction:column;
+}
+
+.brand {
+    display:flex;
+    align-items:center;
+    gap:11px;
+    padding:0 8px 34px;
+}
+
+.brand strong {
+    display:block;
+    font-size:18px;
+    letter-spacing:2.5px;
+}
+
+.brand small {
+    color:var(--muted);
+    font-size:9px;
+    letter-spacing:1px;
+}
+
+.logo {
+    font-size:42px;
+    line-height:1;
+    color:var(--cyan);
+    text-shadow:0 0 20px #2dd4ff55;
+}
+
+.navlabel {
+    font-size:10px;
+    color:#61718e;
+    letter-spacing:1.6px;
+    font-weight:700;
+    margin:22px 10px 12px;
+}
+
+nav a {
+    display:block;
+    color:#9cabc4;
+    text-decoration:none;
+    padding:14px;
+    border-radius:8px;
+    margin-bottom:4px;
+    transition:background .2s,color .2s;
+}
+
+nav a:hover,nav a:focus {
+    color:var(--cyan);
+    background:#15273a;
+}
+
+.sidebarbottom {
+    margin-top:auto;
+    border:1px solid var(--border);
+    padding:15px;
+    border-radius:12px;
+    line-height:1.8;
+    overflow-wrap:anywhere;
+}
+
+.sidebarbottom small,.sidebarbottom p {
+    font-size:11px;
+    color:var(--muted);
+}
+
+.node {
+    color:var(--green);
+    font-size:10px;
+    letter-spacing:1px;
+}
+
+main {
+    margin-left:232px;
+    padding:34px;
+    max-width:2100px;
+}
+
+header,.panelhead,.stathead,.control,.uptime,footer {
+    display:flex;
+    justify-content:space-between;
+    align-items:center;
+    gap:12px;
+}
+
+header {margin-bottom:28px}
+
+h1 {
+    font-size:30px;
+    letter-spacing:-.8px;
+    margin:7px 0;
+}
+
+h2 {
+    font-size:16px;
+    margin:0 0 5px;
+    font-weight:650;
+}
+
+p {color:var(--muted);margin:0;line-height:1.6}
+
+.eyebrow {
+    color:var(--cyan);
+    font-size:10px;
+    font-weight:700;
+    letter-spacing:2px;
+}
+
+.header-right {text-align:right}
+
+#clock {
+    margin-top:10px;
+    font:13px monospace;
+    color:var(--muted);
+}
+
+.stats,.grid {
+    display:grid;
+    gap:18px;
+    margin-bottom:18px;
+}
+
+.stats {grid-template-columns:repeat(4,minmax(0,1fr))}
+.grid {grid-template-columns:minmax(0,2fr) minmax(270px,1fr)}
+.equal {grid-template-columns:repeat(2,minmax(0,1fr))}
+
+.card {
+    background:linear-gradient(145deg,#101a2a,#0d1421);
+    border:1px solid var(--border);
+    border-radius:15px;
+    padding:23px;
+    min-width:0;
+    box-shadow:0 6px 24px #00000015;
+    scroll-margin-top:20px;
+}
+
+.stat {
+    position:relative;
+    overflow:hidden;
+    min-height:180px;
+}
+
+.stathead {
+    color:var(--muted);
+    font-weight:600;
+    font-size:11px;
+    letter-spacing:1px;
+}
+
+.stathead b {font-size:24px}
+
+.value {
+    font-size:clamp(26px,3vw,40px);
+    font-weight:650;
+    letter-spacing:-1.5px;
+    margin:12px 0 3px;
+    font-variant-numeric:tabular-nums;
+}
+
+.cyan {color:var(--cyan)}
+.green {color:var(--green)}
+.purple {color:var(--purple)}
+.amber {color:var(--amber)}
+.sub,.statfooter {font-size:12px;color:var(--muted)}
+.statfooter {margin-top:21px}
+
+.spark {
+    width:100%;
+    height:37px;
+    display:block;
+    margin-top:7px;
+}
+
+.panelhead {margin-bottom:22px}
+.panelhead p {font-size:12px}
+
+.ranges {
+    display:flex;
+    gap:4px;
+    background:#080f1c;
+    border:1px solid var(--border);
+    border-radius:8px;
+    padding:4px;
+}
+
+button {
+    color:var(--muted);
+    border:0;
+    background:none;
+    border-radius:5px;
+    padding:7px 10px;
+    cursor:pointer;
+    font-weight:600;
+    font-size:11px;
+}
+
+button:hover,button.active {
+    background:#19354d;
+    color:var(--cyan);
+}
+
+.chartwrap {position:relative;height:255px}
+#chart {width:100%;height:100%;display:block}
+
+#tooltip {
+    position:absolute;
+    background:#111f32;
+    border:1px solid #324969;
+    padding:10px;
+    top:10px;
+    right:10px;
+    border-radius:8px;
+    pointer-events:none;
+    font:12px monospace;
+    white-space:pre-line;
+    line-height:1.7;
+}
+
+.legend {
+    display:flex;
+    gap:24px;
+    color:var(--muted);
+    font-size:12px;
+    padding-top:16px;
+}
+
+.dot {
+    display:inline-block;
+    height:8px;
+    width:8px;
+    margin-right:7px;
+    border-radius:50%;
+}
+
+.in {background:var(--cyan)}
+.out {background:var(--purple)}
+
+.meter {margin:29px 0}
+.meter div {
+    display:flex;
+    justify-content:space-between;
+    margin-bottom:12px;
+    color:#a6b5cd;
+}
+
+.meter b {color:var(--text);font-family:monospace}
+
+progress {
+    width:100%;
+    height:8px;
+    border:0;
+    border-radius:20px;
+    overflow:hidden;
+    background:#1a2940;
+    accent-color:var(--cyan);
+}
+
+progress::-webkit-progress-bar {background:#1a2940}
+progress::-webkit-progress-value {
+    background:linear-gradient(90deg,#2687da,#2dd4ff);
+    border-radius:20px;
+}
+progress::-moz-progress-bar {background:var(--cyan)}
+progress.warning {accent-color:var(--amber)}
+progress.warning::-webkit-progress-value {background:var(--amber)}
+progress.warning::-moz-progress-bar {background:var(--amber)}
+
+.uptime {
+    border-top:1px solid var(--border);
+    padding-top:20px;
+    color:var(--muted);
+}
+
+.uptime strong {color:var(--green);font-family:monospace}
+
+.control {
+    border-bottom:1px solid #1b293d;
+    padding:15px 0;
+    color:#bdc9dc;
+}
+
+.badge {
+    display:inline-flex;
+    padding:6px 10px;
+    border-radius:6px;
+    font-size:10px;
+    font-weight:700;
+    letter-spacing:.6px;
+    white-space:nowrap;
+}
+
+.good {
+    color:var(--green);
+    background:#10352e;
+}
+
+.bad {
+    color:var(--red);
+    background:#391d2b;
+}
+
+.unknown {
+    color:var(--amber);
+    background:#352b1c;
+}
+
+.note {font-size:11px;margin-top:14px}
+
+.alertcount {
+    background:#30283e;
+    color:#d9bcff;
+    min-width:30px;
+    text-align:center;
+    border-radius:8px;
+    padding:7px;
+    font-weight:bold;
+}
+
+.alert {
+    display:flex;
+    gap:12px;
+    border:1px solid var(--border);
+    padding:14px;
+    margin-bottom:10px;
+    border-radius:9px;
+    align-items:flex-start;
+}
+
+.alert strong {font-size:13px}
+.alert p {font-size:12px;margin-top:4px}
+
+.empty {
+    text-align:center;
+    color:var(--muted);
+    padding:38px 10px;
+    line-height:2;
+}
+
+.empty strong {
+    display:block;
+    font-size:16px;
+    color:var(--green);
+}
+
+.export {
+    text-decoration:none;
+    border:1px solid #285175;
+    color:var(--cyan);
+    background:#10263b;
+    padding:10px 15px;
+    border-radius:8px;
+    font-size:12px;
+    white-space:nowrap;
+}
+
+.tablewrap {overflow:auto}
+
+table {
+    width:100%;
+    border-collapse:collapse;
+    white-space:nowrap;
+}
+
+th,td {
+    text-align:left;
+    padding:15px;
+    border-bottom:1px solid var(--border);
+}
+
+th {
+    color:var(--muted);
+    font-size:10px;
+    letter-spacing:.8px;
+}
+
+td {
+    font-size:13px;
+    font-variant-numeric:tabular-nums;
+}
+
+tbody tr:hover {background:#152237}
+
+footer {
+    font-size:11px;
+    color:#71829f;
+    padding:25px 0 5px;
+    letter-spacing:.4px;
+}
+
+#error {
+    background:#391d2b;
+    color:var(--red);
+    padding:15px;
+    border-radius:10px;
+    margin-bottom:18px;
+}
+
+@media(max-width:1180px) {
+    .stats {grid-template-columns:repeat(2,minmax(0,1fr))}
+    .grid {grid-template-columns:1fr}
+}
+
+@media(max-width:850px) {
+    aside {
+        position:static;
+        width:100%;
+        padding:18px;
+    }
+    .brand {padding:0 0 15px}
+    .navlabel,.sidebarbottom {display:none}
+    nav {display:flex;flex-wrap:wrap}
+    nav a {padding:9px;font-size:12px}
+    main {margin:0;padding:18px}
+}
+
+@media(max-width:540px) {
+    .stats {grid-template-columns:1fr 1fr;gap:10px}
+    .card {padding:15px}
+    .stathead {font-size:9px;letter-spacing:0}
+    .stathead b {font-size:18px}
+    .stat {min-height:150px}
+    .value {font-size:26px}
+    .panelhead {flex-wrap:wrap}
+    h1 {font-size:23px}
+    header {align-items:flex-start}
+    .eyebrow {font-size:9px;letter-spacing:1px}
+    .sub {font-size:11px}
+    footer {flex-direction:column}
+    .chartwrap {height:210px}
+}
+"""
+
+
+JS = r"""
+const $ = id => document.getElementById(id);
+
+let selectedRange = 3600;
+let points = [];
+let currentRequest = 0;
+
+const cyan = '#2dd4ff';
+const purple = '#a78bfa';
+
+function text(id, value) {
+    $(id).textContent = value;
+}
+
+function element(tag, content, className) {
+    const e = document.createElement(tag);
+    if (content !== undefined) e.textContent = content;
+    if (className) e.className = className;
+    return e;
+}
+
+function bytes(n) {
+    const units = ['B','KiB','MiB','GiB','TiB','PiB'];
+    let i = 0;
+
+    while (n >= 1024 && i < units.length - 1) {
+        n /= 1024;
+        i++;
+    }
+
+    return n.toFixed(2) + ' ' + units[i];
+}
+
+function duration(seconds) {
+    const days = Math.floor(seconds / 86400);
+    const hours = Math.floor(seconds % 86400 / 3600);
+    const minutes = Math.floor(seconds % 3600 / 60);
+
+    return `${days}d ${hours}h ${minutes}m`;
+}
+
+function timeLabel(ts) {
+    return new Date(ts * 1000).toLocaleTimeString(
+        [], {hour:'2-digit',minute:'2-digit'}
+    );
+}
+
+function badge(id, value) {
+    const good = [
+        'ACTIVE','ENABLED','ENFORCING','VISIBLE','ONLINE'
+    ];
+
+    const bad = [
+        'FAILED','DISABLED','INACTIVE','PERMISSIVE','OFFLINE'
+    ];
+
+    $(id).className = 'badge ' + (
+        good.includes(value) ? 'good' :
+        bad.includes(value) ? 'bad' : 'unknown'
+    );
+
+    text(id, value);
+}
+
+function canvasContext(id) {
+    const canvas = $(id);
+    const dpr = window.devicePixelRatio || 1;
+    const rect = canvas.getBoundingClientRect();
+
+    canvas.width = Math.max(1, Math.round(rect.width * dpr));
+    canvas.height = Math.max(1, Math.round(rect.height * dpr));
+
+    const ctx = canvas.getContext('2d');
+    ctx.scale(dpr, dpr);
+
+    return [ctx, rect.width, rect.height];
+}
+
+function spark(id, index, color) {
+    const [ctx,w,h] = canvasContext(id);
+    const data = points.slice(-55);
+
+    if (data.length < 2) return;
+
+    const max = Math.max(.001,...data.map(p => p[index]));
+
+    ctx.beginPath();
+
+    data.forEach((p,i) => {
+        const x = i / (data.length - 1) * w;
+        const y = h - 2 - p[index] / max * (h - 5);
+
+        if (i === 0) ctx.moveTo(x,y);
+        else ctx.lineTo(x,y);
+    });
+
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 1.8;
+    ctx.stroke();
+
+    ctx.lineTo(w,h);
+    ctx.lineTo(0,h);
+    ctx.closePath();
+
+    const gradient = ctx.createLinearGradient(0,0,0,h);
+    gradient.addColorStop(0,color + '40');
+    gradient.addColorStop(1,color + '00');
+
+    ctx.fillStyle = gradient;
+    ctx.fill();
+}
+
+function drawChart() {
+    const [ctx,w,h] = canvasContext('chart');
+
+    spark('rxspark', 1, cyan);
+    spark('txspark', 2, purple);
+
+    if (points.length < 2) {
+        ctx.fillStyle = '#8493ae';
+        ctx.font = '13px system-ui';
+        ctx.fillText('Collecting traffic history...',20,h/2);
+        return;
+    }
+
+    const left = 55, right = 12, top = 12, bottom = 28;
+    const width = w - left - right;
+    const height = h - top - bottom;
+
+    const max = Math.max(
+        .01,
+        ...points.map(p => Math.max(p[1],p[2]))
+    ) * 1.15;
+
+    const first = points[0][0];
+    const last = points[points.length - 1][0];
+    const span = Math.max(1,last-first);
+
+    const X = p => left + (p[0]-first)/span*width;
+    const Y = v => top + height - v/max*height;
+
+    ctx.font = '10px monospace';
+
+    for (let i=0;i<=5;i++) {
+        const y = top + i/5 * height;
+
+        ctx.strokeStyle = '#1e3047';
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(left,y);
+        ctx.lineTo(w-right,y);
+        ctx.stroke();
+
+        ctx.fillStyle = '#8193af';
+        ctx.textAlign = 'right';
+        ctx.fillText(
+            (max * (1-i/5)).toFixed(max < 1 ? 3 : 1),
+            left-8,
+            y+4
+        );
+    }
+
+    const labels = w < 450 ? 3 : 5;
+
+    for (let i=0;i<=labels;i++) {
+        const ts = first + span * i/labels;
+
+        ctx.textAlign = i === 0 ? 'left' :
+                        i === labels ? 'right' : 'center';
+
+        ctx.fillText(
+            timeLabel(ts),
+            left + width * i/labels,
+            h-5
+        );
+    }
+
+    function line(index,color) {
+        ctx.beginPath();
+
+        points.forEach((p,i) => {
+            const x=X(p), y=Y(p[index]);
+            if (!i) ctx.moveTo(x,y);
+            else ctx.lineTo(x,y);
+        });
+
+        ctx.strokeStyle=color;
+        ctx.lineWidth=2;
+        ctx.lineJoin='round';
+        ctx.stroke();
+
+        ctx.lineTo(X(points[points.length-1]),top+height);
+        ctx.lineTo(X(points[0]),top+height);
+        ctx.closePath();
+
+        const fill=ctx.createLinearGradient(0,top,0,top+height);
+        fill.addColorStop(0,color+'36');
+        fill.addColorStop(1,color+'00');
+
+        ctx.fillStyle=fill;
+        ctx.fill();
+    }
+
+    line(1,cyan);
+    line(2,purple);
+}
+
+$('chart').addEventListener('pointermove', event => {
+    if (points.length < 2) return;
+
+    const rect = $('chart').getBoundingClientRect();
+    const ratio = Math.max(0, Math.min(
+        1,
+        (event.clientX - rect.left - 55) / Math.max(1,rect.width-67)
+    ));
+
+    const first = points[0][0];
+    const last = points[points.length-1][0];
+    const target = first + ratio * (last-first);
+
+    const p = points.reduce(
+        (a,b) => Math.abs(a[0]-target) < Math.abs(b[0]-target) ? a : b
+    );
+
+    $('tooltip').hidden=false;
+
+    text(
+        'tooltip',
+        timeLabel(p[0]) +
+        '\n↓ ' + p[1].toFixed(3) + ' Mbps' +
+        '\n↑ ' + p[2].toFixed(3) + ' Mbps'
+    );
+});
+
+$('chart').addEventListener('pointerleave', () => {
+    $('tooltip').hidden=true;
+});
+
+function renderInterfaces(interfaces) {
+    const body=$('interfacebody');
+    body.replaceChildren();
+
+    interfaces.forEach(n => {
+        const tr=element('tr');
+
+        tr.append(element('td',n.name));
+
+        const state=element('td');
+
+        state.append(
+            element(
+                'span',
+                n.state.toUpperCase(),
+                'badge ' + (n.state === 'up' ? 'good' : 'unknown')
+            )
+        );
+
+        tr.append(state);
+        tr.append(element('td',bytes(n.rx)));
+        tr.append(element('td',bytes(n.tx)));
+        tr.append(element('td',n.rx_packets.toLocaleString()));
+        tr.append(element('td',n.tx_packets.toLocaleString()));
+        tr.append(element('td',n.drops.toLocaleString()));
+        tr.append(element('td',n.errors.toLocaleString()));
+
+        body.append(tr);
+    });
+
+    if (!interfaces.length) {
+        const tr = element('tr');
+        const td = element('td','No non-loopback interfaces available.');
+        td.colSpan=8;
+        tr.append(td);
+        body.append(tr);
+    }
+}
+
+function renderAlerts(alerts) {
+    const list=$('alertlist');
+    list.replaceChildren();
+
+    text('alertcount',alerts.length);
+
+    if (!alerts.length) {
+        const div=element('div',undefined,'empty');
+
+        div.append(element('strong','✓ No active threshold alerts'));
+        div.append(element('p','Only configured local checks are evaluated.'));
+
+        list.append(div);
+        return;
+    }
+
+    alerts.forEach(a => {
+        const row=element('div',undefined,'alert');
+
+        row.append(
+            element(
+                'span',
+                a.level,
+                'badge ' + (a.level === 'HIGH' ? 'bad' : 'unknown')
+            )
+        );
+
+        const info=element('div');
+        info.append(element('strong',a.title));
+        info.append(element('p',a.detail));
+
+        row.append(info);
+        list.append(row);
+    });
+}
+
+function render(m) {
+    text('hostname',m.host);
+    text('kernel','Linux ' + m.kernel);
+
+    text('rx',m.rx.toFixed(2));
+    text('tx',m.tx.toFixed(2));
+    text('connections',m.connections.toLocaleString());
+
+    text('auth',m.auth === null ? 'N/A' : m.auth);
+
+    text(
+        'authinfo',
+        m.auth === null ? 'Journal data unavailable' : 'Local journal'
+    );
+
+    ['cpu','ram','disk'].forEach(key => {
+        text(key,m[key].toFixed(1)+'%');
+
+        const bar=$(key+'bar');
+        bar.value=m[key];
+        bar.classList.toggle('warning',m[key]>=85);
+    });
+
+    text('uptime',duration(m.uptime));
+
+    ['firewall','fail2ban','mac'].forEach(
+        key => badge(key,m[key])
+    );
+
+    badge('journal',m.auth === null ? 'UNKNOWN' : 'VISIBLE');
+
+    renderAlerts(m.alerts);
+    renderInterfaces(m.interfaces);
+
+    text(
+        'updated',
+        'Last collection: ' +
+        new Date(m.ts*1000).toLocaleString()
+    );
+}
+
+async function refresh() {
+    const request = ++currentRequest;
+
+    try {
+        const response = await fetch(
+            '/api/metrics?range=' + selectedRange,
+            {cache:'no-store',signal:AbortSignal.timeout(10000)}
+        );
+
+        if (!response.ok) throw new Error('Collector unavailable');
+
+        const data=await response.json();
+
+        if (request !== currentRequest) return;
+
+        render(data.latest);
+
+        points=data.history;
+        drawChart();
+
+        const stale = data.collector_error ||
+                      Date.now()/1000-data.latest.ts > 30;
+
+        $('error').hidden=!stale;
+
+        if (stale) {
+            badge('status','STALE');
+            text('error','Telemetry is stale. Check the collector service.');
+        } else {
+            badge('status','ONLINE');
+        }
+
+    } catch (e) {
+        if (request !== currentRequest) return;
+
+        badge('status','OFFLINE');
+        $('error').hidden=false;
+        text('error','Waiting for the monitoring collector.');
+    }
+}
+
+document.querySelectorAll('[data-range]').forEach(button => {
+    button.addEventListener('click',() => {
+        document.querySelectorAll('[data-range]').forEach(
+            b => b.classList.remove('active')
+        );
+
+        button.classList.add('active');
+        selectedRange=Number(button.dataset.range);
+
+        refresh();
+    });
+});
+
+function clock() {
+    text('clock',new Date().toLocaleTimeString());
+}
+
+window.addEventListener('resize',drawChart);
+
+clock();
+refresh();
+
+setInterval(clock,1000);
+setInterval(refresh,5000);
+"""
+
+
+# ============================================================
+# HTTP SERVER
+# ============================================================
+
+class Dashboard(BaseHTTPRequestHandler):
+
+    server_version = "Sentinel"
+    sys_version = ""
+
+    def respond(self, body, content_type, status=200, download=False):
+        if isinstance(body, str):
+            body = body.encode("utf-8")
+
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Cross-Origin-Resource-Policy", "same-origin")
+        self.send_header(
+            "Content-Security-Policy",
+            "default-src 'none'; "
+            "script-src 'self'; "
+            "style-src 'self'; "
+            "connect-src 'self'; "
+            "img-src 'self'; "
+            "frame-ancestors 'none'; "
+            "base-uri 'none'; "
+            "form-action 'none'"
+        )
+
+        if download:
+            self.send_header(
+                "Content-Disposition",
+                'attachment; filename="sentinel-metrics.csv"'
+            )
+
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        allowed_hosts = {
+            f"127.0.0.1:{PORT}",
+            f"localhost:{PORT}"
+        }
+
+        if self.headers.get("Host", "").lower() not in allowed_hosts:
+            self.respond("Invalid host", "text/plain", 403)
+            return
+
+        parsed = urlsplit(self.path)
+        path = parsed.path
+
+        if path == "/":
+            self.respond(HTML, "text/html; charset=utf-8")
+            return
+
+        if path == "/style.css":
+            self.respond(CSS, "text/css; charset=utf-8")
+            return
+
+        if path == "/app.js":
+            self.respond(JS, "application/javascript; charset=utf-8")
+            return
+
+        if path == "/api/metrics":
+            ranges = {
+                "range=900": 900,
+                "range=3600": 3600,
+                "range=21600": 21600,
+                "range=86400": 86400
+            }
+
+            seconds = ranges.get(parsed.query, 3600)
+
+            with LOCK:
+                latest = LATEST
+                error = COLLECTOR_ERROR
+
+            if latest is None:
+                self.respond(
+                    '{"error":"Initializing"}',
+                    "application/json",
+                    503
+                )
+                return
+
+            payload = {
+                "latest": latest,
+                "history": history(seconds),
+                "collector_error": error
+            }
+
+            self.respond(
+                json.dumps(payload, allow_nan=False),
+                "application/json"
+            )
+            return
+
+        if path == "/export.csv":
+            output = io.StringIO()
+            writer = csv.writer(output)
+
+            writer.writerow([
+                "timestamp_utc",
+                "inbound_mbps",
+                "outbound_mbps",
+                "cpu_percent",
+                "memory_percent",
+                "disk_percent",
+                "tcp_established",
+                "ssh_failures_last_hour"
+            ])
+
+            with database() as db:
+                rows = db.execute("""
+                    SELECT ts, rx, tx, cpu, ram, disk, connections, auth
+                    FROM metrics
+                    WHERE ts >= ?
+                    ORDER BY ts
+                """, (int(time.time()) - RETENTION,))
+
+                for row in rows:
+                    stamp = datetime.fromtimestamp(
+                        row[0], timezone.utc
+                    ).isoformat()
+
+                    writer.writerow([stamp, *row[1:]])
+
+            self.respond(
+                output.getvalue(),
+                "text/csv; charset=utf-8",
+                download=True
+            )
+            return
+
+        self.respond("Not found", "text/plain", 404)
+
+    def log_message(self, format, *args):
+        pass
+
+
+# ============================================================
+# STARTUP
+# ============================================================
+
+if __name__ == "__main__":
+    initialize()
+
+    server = ThreadingHTTPServer((HOST, PORT), Dashboard)
+
+    worker = threading.Thread(
+        target=collector,
+        daemon=True,
+        name="sentinel-collector"
+    )
+
+    worker.start()
+
+    print("""
+    ╔═══════════════════════════════════════════╗
+    ║               SENTINEL                    ║
+    ║        SECURITY OPERATIONS CENTER         ║
+    ╚═══════════════════════════════════════════╝
+    """)
+
+    print(f"Dashboard : http://{HOST}:{PORT}")
+    print(f"Database  : {DB}")
+    print(f"Interval  : {INTERVAL} seconds")
+    print(f"Retention : {RETENTION // 3600} hours")
+    print("Mode      : Local / Read-only monitoring")
+    print("Press CTRL+C to stop.\n")
+
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\nStopping Sentinel...")
+    finally:
+        server.server_close()
